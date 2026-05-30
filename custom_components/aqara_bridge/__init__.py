@@ -3,6 +3,7 @@ from email import message
 import re
 import logging
 
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import aiohttp_client
@@ -101,9 +102,30 @@ async def async_setup_entry(hass, entry):
     aiotcloud.update_token_event_callback = token_updated
     if manager._msg_handler is not None:
         # 如果重新配置，重新启动mq
-        manager._msg_handler.stop()
+        # Use async_stop() (bounded, off-loop) to avoid blocking the
+        # event loop / hanging on librocketmq during reconfigure —
+        # same failure mode that motivated the HA-stop listener below.
+        await manager._msg_handler.async_stop()
     await manager.start_msg_hanlder(
         data[CONF_ENTRY_APP_ID], data[CONF_ENTRY_APP_KEY], data[CONF_ENTRY_KEY_ID]
+    )
+
+    # Ensure the RocketMQ consumer is shut down when HA stops.
+    # Without this, the consumer's ~49 native worker threads outlive
+    # HA's main exit path and block the Python interpreter indefinitely,
+    # causing in-container restarts to hang forever and requiring a
+    # `docker compose restart` to recover.
+    async def _async_stop_consumer(event):
+        if manager._msg_handler is not None:
+            _LOGGER.info(
+                "AqaraBridge: stopping RocketMQ consumer on HA shutdown"
+            )
+            await manager._msg_handler.async_stop()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, _async_stop_consumer
+        )
     )
     if (
         datetime.datetime.strptime(
@@ -111,9 +133,15 @@ async def async_setup_entry(hass, entry):
         )
         <= datetime.datetime.now()
     ):
-        resp = aiotcloud.async_refresh_token(data.get(CONF_ENTRY_AUTH_REFRESH_TOKEN))
-        if isinstance(resp, dict) and resp["code"] == 0:
+        aiotcloud.set_country(data.get(CONF_ENTRY_AUTH_COUNTRY_CODE))
+        resp = await aiotcloud.async_refresh_token(
+            data.get(CONF_ENTRY_AUTH_REFRESH_TOKEN)
+        )
+        if isinstance(resp, dict) and resp.get("code") == 0:
             auth_entry = gen_auth_entry(
+                data.get(CONF_ENTRY_APP_ID),
+                data.get(CONF_ENTRY_APP_KEY),
+                data.get(CONF_ENTRY_KEY_ID),
                 data.get(CONF_ENTRY_AUTH_ACCOUNT),
                 data.get(CONF_ENTRY_AUTH_ACCOUNT_TYPE),
                 data.get(CONF_ENTRY_AUTH_COUNTRY_CODE),
@@ -121,8 +149,13 @@ async def async_setup_entry(hass, entry):
             )
             hass.config_entries.async_update_entry(entry, data=auth_entry)
         else:
-            # TODO 这里需要处理刷新令牌失败的情况
-            return False
+            _LOGGER.error(
+                "AqaraBridge: token refresh failed at startup (resp=%s); "
+                "raising ConfigEntryAuthFailed to trigger reauth flow",
+                resp,
+            )
+            from homeassistant.exceptions import ConfigEntryAuthFailed
+            raise ConfigEntryAuthFailed("Aqara token refresh failed")
     else:
         aiotcloud.set_country(data.get(CONF_ENTRY_AUTH_COUNTRY_CODE))
         aiotcloud.access_token = data.get(CONF_ENTRY_AUTH_ACCESS_TOKEN)
